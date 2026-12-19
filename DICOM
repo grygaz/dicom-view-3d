@@ -1,0 +1,265 @@
+#!/usr/bin/python3
+import sys
+from pathlib import Path
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent/'lib'))
+import os
+if '--lt' not in sys.argv:
+    os.environ['LANGUAGE']='en'
+from ui_lang import T
+import numpy as np
+import pydicom
+import gi
+gi.require_version('Gtk','3.0')
+from gi.repository import Gtk as G, Gdk, GLib, GdkPixbuf
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+def scan(root):
+    groups=defaultdict(list)
+    for p in root.rglob('*'):
+        if not p.is_file() or p.name.upper()=='DICOMDIR': continue
+        try:
+            a=pydicom.dcmread(p,stop_before_pixels=True)
+            if not a.get('Rows') or not a.get('Columns'):continue
+            groups[int(a.get('SeriesNumber') or 0),str(a.SeriesInstanceUID)].append(
+                (int(a.get('InstanceNumber') or 0),p,str(a.get('SeriesDescription') or a.Modality)))
+        except Exception:continue
+    return [(n,sorted(v)) for (n,_),v in sorted(groups.items())]
+
+def first(x):
+    return float(x[0] if isinstance(x,list) or isinstance(x,pydicom.multival.MultiValue) else x)
+
+def read(path):
+    d=pydicom.dcmread(path)
+    a=d.pixel_array
+    if int(d.get('NumberOfFrames',1))!=1: raise ValueError(T('Multi-frame images are not supported','Keli kadrai viename faile nepalaikomi'))
+    if a.ndim==2:
+        a=a.astype(np.float32)*float(d.get('RescaleSlope',1))+float(d.get('RescaleIntercept',0))
+        c=first(d.WindowCenter) if 'WindowCenter' in d else float(a.min()+a.max())/2
+        w=first(d.WindowWidth) if 'WindowWidth' in d else float(a.max()-a.min())+1
+    else:c,w=128,256
+    y,x=map(float,d.get('PixelSpacing',[1,1]))
+    return a,c,max(1,w),d.PhotometricInterpretation=='MONOCHROME1',y/x
+
+def render(a,c,w,inv):
+    v=np.clip((a.astype(np.float32)-c+0.5)/max(w-1,1e-6)+.5,0,1)
+    if inv:v=1-v
+    rgb=(v*255+.5).astype('uint8')
+    if rgb.ndim==2:rgb=rgb.repeat(3).reshape(*rgb.shape,3)
+    h,b=rgb.shape[:2]
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(rgb.tobytes()),GdkPixbuf.Colorspace.RGB,False,8,b,h,b*3)
+
+class Viewer(G.Window):
+    def __init__(self,root):
+        super().__init__(title=T('DICOM View 3D','DICOM  •  Vaizdų peržiūra'))
+        self.set_default_size(1120,790)
+        self.connect('destroy',lambda *_:G.main_quit())
+        self.pool=ThreadPoolExecutor(1)
+        self.pix=None
+        self.files=[]
+        self.drag=None
+        self.token=0
+        self.reset_view()
+        box=G.Box(orientation=G.Orientation.VERTICAL,spacing=6)
+        self.add(box)
+        bar=G.Box(spacing=6,margin=6)
+        box.pack_start(bar,False,False,0)
+        def button(label,fn):
+            b=G.Button(label=label)
+            b.connect('clicked',lambda *_:fn())
+            bar.add(b)
+        button(T('Open folder','Atverti aplanką'),self.choose)
+        button('MPR / 3D',self.open_mpr)
+        button('−',lambda:self.zoom(.8))
+        button('+',lambda:self.zoom(1.25))
+        button(T('Reset','Atkurti'),self.reset_view)
+        self.inv=G.CheckButton(label=T('Invert','Invertuoti'))
+        self.inv.connect('toggled',self.refresh)
+        bar.add(self.inv)
+        button(T('Full screen','Visas ekranas'),self.full)
+        self.theme=G.CheckButton(label=T('Dark mode','Tamsi tema'))
+        self.theme.connect('toggled',lambda b:G.Settings.get_default().set_property('gtk-application-prefer-dark-theme',b.get_active()))
+        bar.add(self.theme)
+        self.info=G.Label()
+        bar.pack_end(self.info,False,False,4)
+        mid=G.Box()
+        box.pack_start(mid,True,True,0)
+        side=G.Box(orientation=G.Orientation.VERTICAL,spacing=10,margin=8)
+        mid.add(side)
+        self.title_label=G.Label(label=T('SERIES','SERIJOS'))
+        language=G.Button(label=T('Lietuvių kalba','English'))
+        language.connect('clicked',self.switch_language)
+        side.add(language)
+        side.add(self.title_label)
+        sc=G.ScrolledWindow()
+        sc.set_size_request(220,160)
+        side.pack_start(sc,True,True,0)
+        self.lst=G.ListBox()
+        sc.add(self.lst)
+        self.lst.connect('row-selected',self.select)
+        side.add(G.Label(label=T('Scroll    •    slices\nCtrl + scroll    •    zoom\nDrag    •    pan\nRight drag    •    window / level\n\nFor viewing only','Ratukas    •    pjūviai\nCtrl + ratukas    •    mastelis\nTempti    •    perkelti\nDešiniu    •    šviesis ir kontrastas\n\nTik peržiūrai'),xalign=0))
+        self.area=G.DrawingArea()
+        mid.pack_start(self.area,True,True,0)
+        self.area.add_events(Gdk.EventMask.SCROLL_MASK|Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.BUTTON_RELEASE_MASK|Gdk.EventMask.POINTER_MOTION_MASK)
+        for event,cb in [('draw',self.draw),('scroll-event',self.scroll),('button-press-event',self.press),('motion-notify-event',self.move),('button-release-event',self.release)]:
+            self.area.connect(event,cb)
+        self.connect('key-press-event',self.key)
+        self.slider=G.Scale.new_with_range(G.Orientation.HORIZONTAL,1,2,1)
+        self.slider.set_draw_value(False)
+        self.slider.connect('value-changed',lambda s:self.load())
+        box.pack_start(self.slider,False,False,0)
+        self.status=G.Label(margin=5)
+        box.add(self.status)
+        self.show_all()
+        if root:self.open(root)
+        else:self.choose()
+
+    def open_mpr(self):
+        if self.files:
+            from mpr import MPR
+            self.mpr=MPR(self,self.files)
+
+    def choose(self):
+        d=G.FileChooserDialog(title=T('Choose a DICOM folder','Pasirinkite DICOM aplanką'),parent=self,action=G.FileChooserAction.SELECT_FOLDER)
+        d.add_buttons(T('Cancel','Atšaukti'),G.ResponseType.CANCEL,T('Open','Atverti'),G.ResponseType.OK)
+        if d.run()==G.ResponseType.OK:self.open(Path(d.get_filename()))
+        d.destroy()
+
+    def switch_language(self,*_):
+        args=[str(Path(__file__).resolve())]
+        if hasattr(self,'root'):args.append(str(self.root))
+        if '--lt' not in sys.argv:args.append('--lt')
+        else:os.environ.pop('LANGUAGE',None)
+        if '--mpr' in sys.argv:args.append('--mpr')
+        os.execv(sys.executable,[sys.executable,*args])
+
+    def open(self,root):
+        self.root=root
+        self.token+=1
+        token=self.token
+        for row in self.lst.get_children():self.lst.remove(row)
+        self.files=[]
+        self.pix=None
+        self.area.queue_draw()
+        self.info.set_text('')
+        self.title_label.set_text(T('SERIES','SERIJOS'))
+        self.status.set_text(T('Reading files…','Skaitomi failai…'))
+        self.pool.submit(scan,root).add_done_callback(lambda f:GLib.idle_add(self.ready,token,f))
+
+    def ready(self,t,f):
+        if t!=self.token:return
+        if f.exception():self.status.set_text(T('Unable to read folder','Nepavyko perskaityti aplanko'));return
+        self.groups=f.result()
+        self.title_label.set_text(T(f'SERIES   {len(self.groups)}   /   IMAGES   {sum(len(v) for n,v in self.groups)}',f'SERIJOS   {len(self.groups)}   /   VAIZDAI   {sum(len(v) for n,v in self.groups)}'))
+        if not self.groups:self.status.set_text(T('No DICOM images found. Choose another folder.','DICOM vaizdų nerasta. Pasirinkite kitą aplanką.'));return
+        for n,v in self.groups:
+            label=G.Label(label=T(f'{n}   ·   {len(v)} images\n{v[0][2]}',f'{n}   ·   {len(v)} vaizd.\n{v[0][2]}'),xalign=0,margin=9)
+            label.set_max_width_chars(24)
+            label.set_line_wrap(True)
+            self.lst.add(label)
+        self.lst.show_all()
+        index=max(range(len(self.groups)),key=lambda i:len(self.groups[i][1]))
+        self.lst.select_row(self.lst.get_row_at_index(index))
+        if '--mpr' in sys.argv and not hasattr(self,'mpr'):self.open_mpr()
+
+    def select(self,l,row):
+        if row is None:return
+        self.files=self.groups[row.get_index()][1]
+        self.pix=None
+        self.reset_view()
+        self.slider.set_range(1,max(2,len(self.files)))
+        self.slider.set_sensitive(len(self.files)>1)
+        self.slider.set_value(1)
+        self.load()
+
+    def load(self):
+        if not self.files:return
+        i=min(len(self.files),round(self.slider.get_value()))
+        try:
+            self.a,self.c,self.w,self.neg,self.aspect=read(self.files[i-1][1])
+            self.pix=True
+            self.refresh()
+            self.status.set_text(T(f'Image   {i} / {len(self.files)}      •      {self.a.shape[1]} × {self.a.shape[0]} px',f'Vaizdas   {i} / {len(self.files)}      •      {self.a.shape[1]} × {self.a.shape[0]} px'))
+        except Exception as e:
+            self.pix=None
+            self.info.set_text('')
+            self.status.set_text(T(f'Image {i} failed to open ({type(e).__name__})',f'Vaizdas {i} neatsidarė ({type(e).__name__})'))
+            self.area.queue_draw()
+
+    def reset_view(self):
+        self.z=1
+        self.x=self.y=self.dc=self.dw=0
+        if hasattr(self,'inv'):
+            self.inv.set_active(False)
+            self.refresh()
+
+    def refresh(self,*_):
+        if self.pix is None:return
+        c,w=self.c+self.dc,max(1,self.w+self.dw)
+        self.pix=render(self.a,c,w,self.neg^self.inv.get_active())
+        self.info.set_text(T(f'Level {c:.0f}    Width {w:.0f}',f'Centras {c:.0f}    Plotis {w:.0f}'))
+        self.area.queue_draw()
+
+    def draw(self,area,cr):
+        cr.set_source_rgb(0,0,0)
+        cr.paint()
+        if self.pix is None:return
+        W,H=area.get_allocated_width(),area.get_allocated_height()
+        h,w=self.a.shape[:2]
+        s=min(W/w,H/(h*self.aspect))*self.z
+        cr.translate((W-w*s)/2+self.x,(H-h*s*self.aspect)/2+self.y)
+        cr.scale(s,s*self.aspect)
+        Gdk.cairo_set_source_pixbuf(cr,self.pix,0,0)
+        cr.paint()
+
+    def zoom(self,k):
+        self.z=min(12,max(.2,self.z*k))
+        self.area.queue_draw()
+    def step(self,n):
+        if len(self.files)>1:self.slider.set_value(self.slider.get_value()+n)
+    def scroll(self,area,e):
+        n=-1 if e.direction==Gdk.ScrollDirection.UP else 1
+        if e.state&Gdk.ModifierType.CONTROL_MASK:self.zoom(1.2**-n)
+        else:self.step(n)
+        return True
+    def press(self,area,e):self.drag=e.button,e.x,e.y
+    def release(self,*_):self.drag=None
+    def move(self,area,e):
+        if not self.drag:return
+        b,x,y=self.drag
+        self.drag=b,e.x,e.y
+        if b==1:
+            self.x+=e.x-x
+            self.y+=e.y-y
+            area.queue_draw()
+        elif b==3 and self.pix is not None:
+            self.dc+=(e.y-y)*self.w/300
+            self.dw=max(1-self.w,self.dw+(e.x-x)*self.w/300)
+            self.refresh()
+    def full(self):
+        if self.get_window().get_state()&Gdk.WindowState.FULLSCREEN:self.unfullscreen()
+        else:self.fullscreen()
+    def key(self,win,e):
+        k=Gdk.keyval_name(e.keyval)
+        if k in ('Left','Up'):self.step(-1)
+        elif k in ('Right','Down'):self.step(1)
+        elif k=='F11':self.full()
+        elif k=='Escape':self.unfullscreen()
+        else:return False
+        return True
+
+if __name__=='__main__':
+    roots=list(Path('/media').glob('*/*/DICOMDIR'))
+    root=Path(sys.argv[1]) if len(sys.argv)>1 and not sys.argv[1].startswith('--') else roots[0].parent if len(roots)==1 else None
+    if '--test' in sys.argv:
+        groups=scan(root)
+        print([len(v) for _,v in groups],flush=True)
+        for _,v in groups:
+            for _,p,_ in v:render(*read(p)[:4])
+        print('OK')
+    else:
+        G.Settings.get_default().set_property('gtk-theme-name','Adwaita')
+        G.Settings.get_default().set_property('gtk-application-prefer-dark-theme',False)
+        viewer=Viewer(root)
+        G.main()
