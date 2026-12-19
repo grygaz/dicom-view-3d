@@ -21,12 +21,6 @@ A Linux desktop viewer for browsing local DICOM studies and exploring CT scans i
 ### Cropped CT volume
 ![Dark theme with a cropped thoracic spine region](screenshots/ct-spine.png)
 
-The three CT screenshots are shared with permission. The original DICOM files are excluded. The images below use the included synthetic test object.
-
-| Series browser | Linked views | Measuring a distance |
-| --- | --- | --- |
-| ![Synthetic slices](screenshots/viewer.png) | ![Synthetic volume](screenshots/mpr.png) | ![88 mm example](screenshots/distance.png) |
-
 ## Run on Linux
 
 The tested environment uses Python 3.12, GTK 3 and an X11 or XWayland display with OpenGL. From the project folder on Ubuntu 24.04, install the system packages and create a virtual environment.
