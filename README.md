@@ -2,6 +2,22 @@
 
 A Linux desktop viewer for browsing local DICOM studies and exploring CT scans in three dimensions. Open a folder, select a series and click **MPR / 3D** to see axial, coronal and sagittal slices alongside a rotatable surface. Click a point in any slice to find it in the other two views.
 
+## Download for Linux
+
+**[Download DICOM View 3D for Linux x86_64 from Google Drive (111 MiB)](https://drive.google.com/file/d/1XbhHHl5gagcYeDuxZu4n-t7Qzu2hTWhJ/view)**
+
+Click **Download** in Google Drive. The single executable includes Python and the application libraries. It was tested on Linux Mint 22.3. For 3D rendering, use an X11 or XWayland desktop with OpenGL support.
+
+Open a terminal in the download folder and verify that the SHA-256 checksum matches before running the file.
+
+```bash
+echo "811e74f5bc097329495f7f0a93880bf10df74e439f3b2d9527be48577ce003f5  DICOM-View-3D" | sha256sum -c - &&
+chmod +x DICOM-View-3D &&
+./DICOM-View-3D
+```
+
+## Preview
+
 ![Linked views of a cardiac CT and a threshold-based 3D surface](screenshots/ct-mpr.png)
 
 ## What you can do
@@ -21,7 +37,7 @@ A Linux desktop viewer for browsing local DICOM studies and exploring CT scans i
 ### Cropped CT volume
 ![Dark theme with a cropped thoracic spine region](screenshots/ct-spine.png)
 
-## Run on Linux
+## Run from source on Linux
 
 The tested environment uses Python 3.12, GTK 3 and an X11 or XWayland display with OpenGL. From the project folder on Ubuntu 24.04, install the system packages and create a virtual environment.
 
